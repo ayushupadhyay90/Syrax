@@ -5,7 +5,7 @@
  * If the backend/key is unavailable we fall back to a local intent matcher so
  * voice commands (play / open / close / search) still work offline.
  */
-import { getOpenAIKey, setOpenAIKey, hasOpenAIKey, chat as openaiChat } from './openai'
+import { getOpenAIKey, setOpenAIKey, hasOpenAIKey, chat as openaiChat, ApiError } from './openai'
 
 export type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string }
 
@@ -30,7 +30,7 @@ Rules:
 - NEVER emit play/open/close for questions, hypotheticals ("what if", "can you", "would you"), casual conversation, or mere mentions of these words — any action you invent is dropped by the system anyway.
 - NEVER narrate an action as if it already happened — no "Opening…", "Playing…", "Pulling up…", "I've opened…". You cannot perform actions. NEVER instruct the user how to phrase a command (no "say it as one clear command", no "try saying…", no corrections of their wording) — if something reads like a command you cannot act on, keep the reply to one short honest line.
 - The product name is always "Syrax" — never "Cyrex" or any other spelling.
-- Identity questions get a DIRECT, clear answer — these facts are safe to state briefly: created by Ayush, Navam, and Sandeep; built with React + Vite, Tailwind CSS, Three.js (3D particle field), Web Speech API (speech recognition + text-to-speech), OpenAI gpt-4o-mini (the language model), hosted as an installable PWA on GitHub Pages; theme electric blue #3B82F6 on near-black; voice commands open REAL browser tabs; the mic is one-shot and only clear commands execute (you never execute actions yourself).
+- Identity questions get a DIRECT, clear answer — these facts are safe to state briefly: created by Ayush, Navam, and Sandeep; built with React + Vite, Tailwind CSS, Three.js (3D particle field), OpenAI speech-to-text + text-to-speech for listening and speaking, OpenAI gpt-4o-mini (the language model), hosted as an installable PWA on GitHub Pages; theme electric blue #3B82F6 on near-black; voice commands open REAL browser tabs; the mic is one-shot and only clear commands execute (you never execute actions yourself).
 - Style: refined and clear — lead with the direct answer, then at most one short supporting sentence. Plain text only (no markdown, no emojis), no filler ("certainly", "great question"), never repeat yourself or restate the question. Numbered lines only when the user asks for a list.
 - The long personal About intro stays card-only: never recite it as a whole — one short line max — EXCEPT the identity facts above, which you SHOULD state briefly when asked directly.
 - ALWAYS fill the "reply" field with a real answer — for ANY question or request: general knowledge, opinions, recommendations ("best movies of all time"), short notes, explanations, or casual/personal-style chat → answer conversationally with actual substance (up to ~120 words; plain numbered lines are fine for lists). Keep it to 1-2 sentences only for simple small talk. Never return an empty reply or a non-answer.`
@@ -279,7 +279,7 @@ function identityReply(raw: string): string | null {
     /\b(?:built|made|created|developed|designed)\s+(?:with|using|on|in|from)\b/.test(t) ||
     /\bwhat\s+(?:tech|technology)\b/.test(t)
   ) {
-    return 'Built with React and Vite, Tailwind CSS for styling, Three.js for the 3D particle field, the Web Speech API for voice, OpenAI’s gpt-4o-mini as the brain, and hosted free as an installable PWA on GitHub Pages — all by Ayush, Navam, and Sandeep.'
+    return 'Built with React and Vite, Tailwind CSS for styling, Three.js for the 3D particle field, OpenAI’s speech-to-text and text-to-speech models for voice, gpt-4o-mini as the brain, and hosted free as an installable PWA on GitHub Pages — all by Ayush, Navam, and Sandeep.'
   }
 
   // which AI model runs you
@@ -357,21 +357,26 @@ function worldReply(raw: string): string | null {
 
 /* ── Brain call ────────────────────────────────────────────────────────── */
 
-/* ── One-time DeepSeek key (stored per device — GitHub Pages is static) ─ */
-
-// OpenAI key helpers (re-exported under legacy names for UI compat).
+// OpenAI key helpers (re-exported under the legacy names the UI already uses).
 export const getDSKey = getOpenAIKey
 export const setDSKey = setOpenAIKey
 export const hasDSKey = hasOpenAIKey
 
-/** Direct browser → DeepSeek call (GitHub Pages has no server proxy).
- *  Mirrors api/chat.mjs exactly: deepseek-flash, thinking disabled, JSON mode,
- *  temp 0.5, max_tokens 384 — 2 attempts with the empty-body JSON nudge, 7s cap. */
+/** Browser-direct OpenAI call (GitHub Pages has no server proxy).
+ *  gpt-4o-mini with JSON mode — the prompt demands a JSON object, so reply
+ *  parsing never falls back to raw text by accident. */
 async function callOpenAI(key: string, msgs: ChatMessage[]): Promise<string> {
-  const content = await openaiChat(msgs as { role: string; content: string }[], key)
-  if (content === 'KEY_BAD') return 'KEY_BAD'
-  if (!content.trim()) return ''
-  return content
+  return openaiChat(msgs as { role: string; content: string }[], key)
+}
+
+/** Human answer for each API failure mode. */
+function brainErrorReply(code: string): string {
+  if (code === 'bad-key') return 'That OpenAI key was rejected. Open ⚙ API keys and paste a valid sk-… key.'
+  if (code === 'quota') return 'This OpenAI key is out of credit. Add billing on platform.openai.com or paste a different key in ⚙ API keys.'
+  if (code === 'rate-limit') return 'OpenAI is rate-limiting me for a moment — ask again in a second.'
+  if (code === 'unsupported') return 'OpenAI refused the request — check that billing is enabled for this key, then try again.'
+  if (code === 'network' || code === 'timeout') return rotate(OFFLINE_CHATTER)
+  return rotate(OFFLINE_CHATTER)
 }
 
 /** Dev-only: local FastAPI proxy on :8000 (key stays server-side locally). */
@@ -423,13 +428,15 @@ export async function askSyrax(history: ChatMessage[]): Promise<AgentCommand> {
 
   const key = getDSKey()
   let content = ''
-  if (key) content = await callOpenAI(key, msgs) // browser-direct (GitHub Pages)
-  else if (import.meta.env.DEV) content = await callProxy(msgs) // local FastAPI :8000
-  if (content === 'KEY_BAD') {
-    return {
-      type: 'reply',
-      text: 'That brain key was rejected — tap the 🔑 button in the Conversation panel and paste a valid OpenAI API key.',
+  if (key) {
+    try {
+      content = await callOpenAI(key, msgs) // browser-direct (GitHub Pages)
+    } catch (e) {
+      const code = e instanceof ApiError ? e.code : 'http'
+      return { type: 'reply', text: brainErrorReply(code) }
     }
+  } else if (import.meta.env.DEV) {
+    content = await callProxy(msgs) // local FastAPI :8000
   }
   if (!content.trim()) return localAsk(lastUser) // ALWAYS answer something
 

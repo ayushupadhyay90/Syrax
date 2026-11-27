@@ -3,8 +3,9 @@ import type { OrbState } from 'thinking-orbs'
 import { OrbCanvas, useHeroSize } from './Chunk1'
 import { SpeechRecognizer } from '../voice/stt'
 import { micLevel } from '../voice/level'
-import { speak, stopSpeaking } from '../voice/tts'
+import { speak, stopSpeaking, primeAudio } from '../voice/tts'
 import { askSyrax, localIntent, cleanSongTitle, hasDSKey, getDSKey, setDSKey, type ChatMessage, type AgentCommand } from '../ai/syrax'
+import { verifyKey, OPENAI_VOICES, getOpenAIVoice, setOpenAIVoice } from '../ai/openai'
 import {
   getCfg,
   setCfg,
@@ -323,6 +324,11 @@ export default function Stage() {
   const [aboutOpen, setAboutOpen] = useState(false)
   const [keyOpen, setKeyOpen] = useState(false)
   const [keyDraft, setKeyDraft] = useState('')
+  const [voiceSel, setVoiceSel] = useState<string>(() => getOpenAIVoice())
+  const [keyBusy, setKeyBusy] = useState(false)
+  const [testingVoice, setTestingVoice] = useState(false)
+  const [keyMsg, setKeyMsg] = useState('')
+  const [keyMsgOk, setKeyMsgOk] = useState(false)
   /* ── multi-device sync (the user's own Supabase project) — optional ── */
   const [cfgOn, setCfgOn] = useState(() => !!getCfg())
   const [syncSetup, setSyncSetup] = useState(false) // config form instead of auth form
@@ -782,6 +788,7 @@ export default function Stage() {
   /** Retry after blocking: re-requests the mic — on success go STRAIGHT into
    *  listening (no extra tap), on failure say exactly why + how to fix it. */
   async function retryMic() {
+    primeAudio()
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
       stream.getTracks().forEach((t) => t.stop())
@@ -841,7 +848,16 @@ export default function Stage() {
       /(?:\s|^)(and|or|then|plus|for|to|search|look|up|find|with|that|which|who|about|on|in|of|my|your|some|the|a|an|tab|tabs|browser|page|by|this|from|at|play|open|listen|stream|put|start|kind|type|sort)$/.test(
         s.trim().toLowerCase(),
       )
-    const flushDelay = (s: string) => (dangling(s) ? 3500 : 1500)
+    const flushDelay = (s: string) =>
+      recognizerRef.current?.utteranceBased
+        ? // OpenAI finals only arrive after the speaker paused, so the command
+          // is already complete — fire fast instead of waiting out a buffer
+          dangling(s)
+          ? 900
+          : 320
+        : dangling(s)
+          ? 3500
+          : 1500
     const armFinalFlush = () => {
       if (finalTimer.current) window.clearTimeout(finalTimer.current)
       finalTimer.current = window.setTimeout(
@@ -913,38 +929,44 @@ export default function Stage() {
           setPhase('idle')
           setStatus('Microphone blocked — allow mic access')
           recognizerRef.current?.stop() // release the mic + kill any restart loop
-        } else if (err === 'network') {
-          // Web Speech drops the connection on flaky networks often — recover
-          // SILENTLY (up to 4×, escalating delays) instead of killing the mic
+        } else if (err === 'no-mic') {
+          micRef.current = false
+          setMicOn(false)
+          setPhase('idle')
+          setStatus('No microphone found')
+          say(
+            'syrax',
+            IS_PHONE
+              ? 'No microphone was found — close any call or recorder using it, then tap the mic again.'
+              : 'No microphone was found — check Windows Settings → Sound → Input, then tap the mic again.',
+          )
+        } else if (err === 'key-missing') {
+          micRef.current = false
+          setMicOn(false)
+          setPhase('idle')
+          setStatus('Add your OpenAI key to use voice')
+          setKeyOpen(true)
+          say(
+            'syrax',
+            'To listen and speak I need an OpenAI API key — it stays on this device. Paste it in ⚙ API keys, then tap the mic.',
+          )
+        } else if (err === 'key-bad') {
+          setKeyOpen(true)
+          setStatus('OpenAI key rejected')
+          say('syrax', 'OpenAI rejected that key. Open ⚙ API keys and paste a valid sk-… key.')
+        } else if (err === 'quota') {
+          setStatus('OpenAI credit exhausted')
+          say('syrax', 'This OpenAI key is out of credit — add billing on platform.openai.com or paste another key in ⚙ API keys.')
+        } else if (err === 'rate-limit') {
+          setStatus('OpenAI busy — still listening')
+        } else if (err === 'network' || err === 'timeout') {
+          // a single utterance failed to transcribe — keep the mic armed
           netRetries.current += 1
-          if (netRetries.current <= 4 && micRef.current) {
-            setStatus('Voice link dropped — reconnecting…')
-            recognizerRef.current?.stop() // end the dead session cleanly (no restart loop)
-            window.setTimeout(() => {
-              if (!micRef.current) return
-              void recognizerRef.current?.start().then(() => {
-                if (micRef.current) {
-                  setPhase('listening')
-                  setStatus('Listening')
-                }
-              })
-            }, 1200 * netRetries.current) // escalating backoff: 1.2s → 4.8s
-          } else {
-            setMessages((m) =>
-              m.some((x) => x.text.startsWith('Voice engine lost'))
-                ? m
-                : [...m, { who: 'syrax', text: 'Voice engine lost the network — check your connection and tap the mic again. (Typed messages always work.)' }],
-            )
-            micRef.current = false
-            setMicOn(false)
-            setPhase('idle')
-            setStatus('Voice engine: network error — retry the mic')
-          }
+          setStatus(netRetries.current > 2 ? 'Network is flaky — still listening' : 'Transcription hiccup — still listening')
         } else if (err === 'audio-capture') {
           say('syrax', 'I can’t reach your microphone — close whatever else is using it (calls, recorders), then tap the mic again.')
         } else if (err !== 'no-speech' && err !== 'aborted') {
-          // full sentences (e.g. the "open in Chrome" hint) go through as-is;
-          // bare error codes get the generic prefix
+          // full sentences go through as-is; bare error codes get the prefix
           say('syrax', err.includes(' ') ? err : `Voice error: ${err}`)
         }
       },
@@ -1521,6 +1543,46 @@ export default function Stage() {
     await sayOutLoud(reply)
   }
 
+  /** Save + verify the OpenAI key from the ⚙ sheet. */
+  async function saveOpenAIKey() {
+    const k = keyDraft.trim() || getDSKey()
+    if (!k) {
+      setKeyMsg('Paste your sk-… key first.')
+      setKeyMsgOk(false)
+      return
+    }
+    setDSKey(k)
+    setKeyDraft('')
+    setKeyBusy(true)
+    setTestingVoice(false)
+    setKeyMsg('Checking the key with OpenAI…')
+    setKeyMsgOk(false)
+    const r = await verifyKey(k)
+    setKeyBusy(false)
+    if (r.ok) {
+      setKeyMsg('Key verified — listening, speaking and gpt-4o-mini answers are live.')
+      setKeyMsgOk(true)
+      window.setTimeout(() => setKeyOpen(false), 1500)
+    } else {
+      setKeyMsg(r.error ?? 'That key did not work.')
+      setKeyMsgOk(false)
+    }
+  }
+
+  /** Hear the selected voice without leaving the sheet. */
+  async function testOpenAIVoice() {
+    primeAudio()
+    setTestingVoice(true)
+    setKeyBusy(true)
+    setKeyMsg('Playing a sample…')
+    setKeyMsgOk(true)
+    const r = await speak('Hi, I am Syrax. Voice check complete.')
+    setTestingVoice(false)
+    setKeyBusy(false)
+    setKeyMsg(r.ok ? 'Voice sounds good.' : (r.error ?? 'Voice playback failed.'))
+    setKeyMsgOk(r.ok)
+  }
+
   function toggleMic() {
     // ⏹ while Syrax speaks: stop the voice, restore the mic to what it was
     if (phase === 'speaking') {
@@ -1551,6 +1613,17 @@ export default function Stage() {
       // the cryptic "blocked mid-task" failure the user kept hitting
       // (no tab is opened here — tabs open ONLY when a command executes)
       void (async () => {
+        primeAudio() // unlock playback for the reply that follows
+        if (!hasDSKey()) {
+          setKeyOpen(true)
+          setPhase('idle')
+          setStatus('Add your OpenAI API key to use voice')
+          say(
+            'syrax',
+            'Voice runs on OpenAI speech models — paste your API key in ⚙ API keys. It stays on this device and is never committed anywhere.',
+          )
+          return
+        }
         if (!(await ensureMicPermission())) {
           closeReserve() // no mic → no command coming → drop the splash
           setStatus('Microphone blocked — use the Retry button below')
@@ -1566,10 +1639,10 @@ export default function Stage() {
         if (!recognizerRef.current?.isActive) {
           closeReserve()
           setPhase('idle')
-          setStatus('Speech service did not start — tap the mic to retry')
+          setStatus('Voice engine did not start — tap the mic to retry')
           say(
             'syrax',
-            'The speech service didn’t start — tap the mic once more, or type your command instead.',
+            'The voice engine didn’t start — tap the mic once more, or type your command instead.',
           )
           return
         }
@@ -1689,7 +1762,7 @@ export default function Stage() {
               })}
             </div>
             <footer className="border-t border-[#3B82F6]/15 px-4 py-2 text-[10px] tracking-wider text-[#3B82F6]/45">
-              Voice works in Chrome / Edge
+              Voice: OpenAI STT + TTS · needs your key
             </footer>
           </div>
         </aside>
@@ -1824,7 +1897,7 @@ export default function Stage() {
               </button>
               <button
                 onClick={() => setKeyOpen(true)}
-                title={hasDSKey() ? 'Brain key installed — tap to change' : 'Add your DeepSeek API key'}
+                title={hasDSKey() ? 'OpenAI key installed — tap to change' : 'Add your OpenAI API key'}
                 className="relative grid h-7 w-7 place-items-center rounded-lg border border-[#3B82F6]/30 text-[13px] text-[#3B82F6]/80 transition-colors hover:border-[#3B82F6]/70 hover:bg-[#3B82F6]/15 hover:text-white"
               >
                 🔑
@@ -1925,23 +1998,23 @@ export default function Stage() {
         </aside>
       </div>
 
-      {/* ── About Syrax overlay ───────────────────────────────────────── */}
-      {/* 🧠 one-time brain key setup — per device, never leaves the browser */}
+      {/* ⚙ Voice & API — the user's OpenAI key, voice picker and self-tests */}
       {keyOpen && (
         <div
           className="fixed inset-0 z-[70] grid place-items-center bg-black/75 p-6 backdrop-blur-md"
           onClick={() => setKeyOpen(false)}
         >
           <div
-            className="hud w-full max-w-md rounded-3xl border border-[#3B82F6]/40 bg-[#071022]/95 p-6 shadow-[0_0_80px_rgba(59,130,246,0.35)]"
+            className="hud max-h-[90vh] w-full max-w-md overflow-y-auto rounded-3xl border border-[#3B82F6]/40 bg-[#071022]/95 p-6 shadow-[0_0_80px_rgba(59,130,246,0.35)]"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h2 className="text-sm font-black tracking-[0.3em] text-[#3B82F6] uppercase">⚙ API keys</h2>
+                <h2 className="text-sm font-black tracking-[0.3em] text-[#3B82F6] uppercase">⚙ Voice &amp; API</h2>
                 <p className="mt-1.5 text-[11.5px] leading-relaxed text-slate-400">
-                  Paste your OpenAI API key once — it is saved <span className="text-[#93C5FD]">only in this browser</span>
-                  (never in the code or on GitHub) and powers my gpt-4o-mini replies.
+                  One OpenAI key powers everything — <span className="text-[#93C5FD]">listening</span> (speech-to-text),{' '}
+                  <span className="text-[#93C5FD]">speaking</span> (text-to-speech) and gpt-4o-mini answers. It is
+                  stored <span className="text-[#93C5FD]">only in this browser</span> — never in the code or on GitHub.
                 </p>
               </div>
               <button
@@ -1953,25 +2026,39 @@ export default function Stage() {
               </button>
             </div>
 
+            <div className="mt-4 flex items-center gap-2 text-[10.5px] tracking-[0.18em] uppercase">
+              <span
+                className={`inline-block h-1.5 w-1.5 rounded-full ${
+                  hasDSKey() ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]' : 'bg-amber-400'
+                }`}
+              />
+              <span className={hasDSKey() ? 'text-emerald-300' : 'text-amber-300'}>
+                {hasDSKey() ? 'Key installed on this device' : 'No key yet — voice is off'}
+              </span>
+            </div>
+
             <input
               autoFocus
               type="password"
               value={keyDraft}
               onChange={(e) => setKeyDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  const k = keyDraft.trim()
-                  if (k) {
-                    setDSKey(k)
-                    say('syrax', 'Brain connected — gpt-4o-mini is live. Ask me anything.')
-                  }
-                  setKeyDraft('')
-                  setKeyOpen(false)
-                }
+                if (e.key === 'Enter') void saveOpenAIKey()
               }}
-              placeholder="sk-…"
-              className="mt-4 w-full rounded-xl border border-[#3B82F6]/30 bg-black/40 px-3 py-2.5 font-mono text-[13px] text-white outline-none transition-colors focus:border-[#3B82F6]"
+              placeholder={hasDSKey() ? 'sk-… (paste a new key to replace)' : 'sk-…'}
+              className="mt-3 w-full rounded-xl border border-[#3B82F6]/30 bg-black/40 px-3 py-2.5 font-mono text-[13px] text-white outline-none transition-colors focus:border-[#3B82F6]"
             />
+
+            {keyMsg && (
+              <p
+                className={`mt-2 text-[11px] leading-relaxed ${
+                  keyMsgOk ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                {keyBusy ? '⏳ ' : keyMsgOk ? '✓ ' : '⚠ '}
+                {keyMsg}
+              </p>
+            )}
 
             <div className="mt-3 flex items-center justify-between gap-2">
               <a
@@ -1988,6 +2075,9 @@ export default function Stage() {
                     onClick={() => {
                       setDSKey('')
                       setKeyDraft('')
+                      setKeyMsg('Key removed from this browser.')
+                      setKeyMsgOk(false)
+                      stopSpeaking()
                     }}
                     className="rounded-lg border border-red-400/40 px-3 py-1.5 text-[11px] text-red-300 transition-colors hover:bg-red-500/15"
                   >
@@ -1995,24 +2085,52 @@ export default function Stage() {
                   </button>
                 )}
                 <button
-                  onClick={() => {
-                    const k = keyDraft.trim()
-                    if (k) {
-                      setDSKey(k)
-                      say('syrax', 'Brain connected — gpt-4o-mini is live. Ask me anything.')
-                    }
-                    setKeyDraft('')
-                    setKeyOpen(false)
-                  }}
-                  className="rounded-lg bg-[#3B82F6] px-4 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#2563EB]"
+                  onClick={() => void testOpenAIVoice()}
+                  disabled={!hasDSKey() || keyBusy}
+                  className="rounded-lg border border-[#3B82F6]/40 px-3 py-1.5 text-[11px] text-[#93C5FD] transition-colors hover:bg-[#3B82F6]/15 disabled:opacity-40"
                 >
-                  Save
+                  {keyBusy && testingVoice ? 'Playing…' : 'Test voice'}
+                </button>
+                <button
+                  onClick={() => void saveOpenAIKey()}
+                  disabled={keyBusy}
+                  className="rounded-lg bg-[#3B82F6] px-4 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#2563EB] disabled:opacity-60"
+                >
+                  {keyBusy && !testingVoice ? 'Checking…' : 'Save'}
                 </button>
               </div>
             </div>
 
-            <p className="mt-3 text-[10.5px] text-slate-500">
-              No key? Every voice command still works and Syrax answers with offline replies.
+            <div className="mt-5 border-t border-[#3B82F6]/15 pt-4">
+              <p className="text-[10.5px] font-semibold tracking-[0.2em] text-[#3B82F6]/80 uppercase">
+                Assistant voice
+              </p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {OPENAI_VOICES.map((v) => (
+                  <button
+                    key={v}
+                    onClick={() => {
+                      setOpenAIVoice(v)
+                      setVoiceSel(v)
+                    }}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] capitalize transition-colors ${
+                      voiceSel === v
+                        ? 'border-[#3B82F6] bg-[#3B82F6]/25 text-white'
+                        : 'border-[#3B82F6]/25 text-slate-400 hover:border-[#3B82F6]/60 hover:text-white'
+                    }`}
+                  >
+                    {v}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-2 text-[10.5px] text-slate-500">
+                Used by OpenAI gpt-4o-mini-tts. Tap “Test voice” after saving your key to hear it.
+              </p>
+            </div>
+
+            <p className="mt-4 text-[10.5px] leading-relaxed text-slate-500">
+              No key? Typed commands still run and Syrax answers with offline replies — the mic needs a key because
+              speech-to-text and text-to-speech are OpenAI models.
             </p>
           </div>
         </div>
