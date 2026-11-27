@@ -4,7 +4,24 @@ import { OrbCanvas, useHeroSize } from './Chunk1'
 import { SpeechRecognizer } from '../voice/stt'
 import { micLevel } from '../voice/level'
 import { speak, stopSpeaking } from '../voice/tts'
-import { askSyrax, localIntent, cleanSongTitle, hasDSKey, setDSKey, type ChatMessage, type AgentCommand } from '../ai/syrax'
+import { askSyrax, localIntent, cleanSongTitle, hasDSKey, getDSKey, setDSKey, type ChatMessage, type AgentCommand } from '../ai/syrax'
+import {
+  getCfg,
+  setCfg,
+  forgetCfg,
+  currentEmail,
+  keySyncEnabled,
+  setKeySync,
+  signUp,
+  signIn,
+  signOut,
+  ensureSession,
+  pullRow,
+  pushRow,
+  sanitizeChat,
+  friendly as syncFriendly,
+  type CloudRow,
+} from '../sync/cloud'
 import { ABOUT_SPOKEN, ABOUT_TEXT, ABOUT_INTRO, ABOUT_PUNCHLINE, ABOUT_OPERATIONS } from '../ai/about'
 import { BrowserPanel, type BrowserTarget } from '../browser/BrowserPanel'
 
@@ -145,6 +162,19 @@ type Msg = {
   href?: string
 }
 
+/** Persisted conversation → LLM memory turns (boot restore AND cloud adopt). */
+function chatToHistory(chat: Msg[]): ChatMessage[] {
+  return chat.slice(-20).map((m) =>
+    m.who === 'you'
+      ? { role: 'user' as const, content: m.text }
+      : {
+          role: 'assistant' as const,
+          // JSON-shaped turns — DeepSeek answers first-try with these
+          content: JSON.stringify({ reply: m.text, action: { type: 'none' } }),
+        },
+  )
+}
+
 /** Phone browsers (Android/iOS Chrome) — mic guidance must point at the mobile
  *  permission UI (site-info ⓘ → Permissions), not the desktop address-bar one. */
 const IS_PHONE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
@@ -154,6 +184,18 @@ const IS_PHONE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
  *  origin — the PC link and the phone link keep separate (non-synced) chats. */
 const CHAT_KEY = 'syrax-chat-v1'
 const CHAT_MAX = 200
+/** Epoch-ms of the last REAL (local) chat edit — the cross-device conflict
+ *  clock: a cloud row newer than this replaces our chat, older never does. */
+const CHAT_TS_KEY = 'syrax-chat-v1-ts'
+
+function loadChatTs(): number {
+  try {
+    const v = Number(localStorage.getItem(CHAT_TS_KEY))
+    return Number.isFinite(v) && v > 0 ? v : 0
+  } catch {
+    return 0
+  }
+}
 
 /**
  * Resolve a YouTube search query → a real video id, PURELY IN THE BROWSER
@@ -281,19 +323,69 @@ export default function Stage() {
   const [aboutOpen, setAboutOpen] = useState(false)
   const [keyOpen, setKeyOpen] = useState(false)
   const [keyDraft, setKeyDraft] = useState('')
+  /* ── multi-device sync (the user's own Supabase project) — optional ── */
+  const [cfgOn, setCfgOn] = useState(() => !!getCfg())
+  const [syncSetup, setSyncSetup] = useState(false) // config form instead of auth form
+  const [cfgUrl, setCfgUrl] = useState('')
+  const [cfgAnon, setCfgAnon] = useState('')
+  const [syncOpen, setSyncOpen] = useState(false)
+  const [syncIn, setSyncIn] = useState(false)
+  const [syncAt, setSyncAt] = useState(0) // last successful cloud round-trip
+  const [syncBusy, setSyncBusy] = useState(false)
+  const [syncErr, setSyncErr] = useState('')
+  const [syncEmail, setSyncEmail] = useState('')
+  const [syncPass, setSyncPass] = useState('')
+  const [keySyncOn, setKeySyncOn] = useState(() => keySyncEnabled())
   const [micBlocked, setMicBlocked] = useState(false)
   const [videoPlaying, setVideoPlaying] = useState(false)
   /** Now-Playing strip (user request): set when a resolved song opens in a
    *  real tab; cleared on "close tabs" / "stop" so nothing lingers. */
   const [nowPlaying, setNowPlaying] = useState<string | null>(null)
 
-  /** Save every change → refresh/close never loses the conversation. */
+  /* ── sync internals: conflict clock + push scheduling ── */
+  const messagesRef = useRef<Msg[]>(messages)
+  const persistInit = useRef(false) // first persist run = restore, not an edit
+  const lastSavedRef = useRef('') // payload of the last accepted change
+  const fromCloudRef = useRef(false) // next persist came FROM the cloud
+  const chatTsRef = useRef<number>(loadChatTs())
+  const pushTimerRef = useRef<number | null>(null)
+
+  /** Save every change → refresh/close never loses the conversation. With
+   *  multi-device sync on, the same change schedules a cloud push. */
   useEffect(() => {
+    const payload = JSON.stringify(messages.slice(-CHAT_MAX))
     try {
-      localStorage.setItem(CHAT_KEY, JSON.stringify(messages.slice(-CHAT_MAX)))
+      localStorage.setItem(CHAT_KEY, payload)
     } catch {
       /* storage quota exceeded — the in-memory chat still works */
     }
+    messagesRef.current = messages
+    if (!persistInit.current) {
+      // first run after load = restore, not an edit — keep the stored clock.
+      // No stored clock + no real chat = a FRESH device → stay at 0 so an
+      // existing cloud conversation WINS the merge instead of being replaced
+      // by our greeting. (A saved chat without a clock = pre-sync upgrade →
+      // stamp it now so the local history keeps priority over an empty row.)
+      persistInit.current = true
+      lastSavedRef.current = payload
+      if (!chatTsRef.current && messages.length > 1) chatTsRef.current = Date.now()
+      return
+    }
+    if (payload === lastSavedRef.current) return // StrictMode re-run / no-op
+    lastSavedRef.current = payload
+    if (fromCloudRef.current) {
+      // this change CAME from the cloud — never push it straight back
+      fromCloudRef.current = false
+      return
+    }
+    chatTsRef.current = Date.now()
+    try {
+      localStorage.setItem(CHAT_TS_KEY, String(chatTsRef.current))
+    } catch {
+      /* ignore */
+    }
+    schedulePush()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages])
 
   /** Ask Anything MEMORY: seed the brain's history from the persisted chat —
@@ -305,15 +397,7 @@ export default function Stage() {
       const raw = localStorage.getItem(CHAT_KEY)
       const saved = raw ? (JSON.parse(raw) as Msg[]) : []
       if (!Array.isArray(saved)) return
-      historyRef.current = saved.slice(-20).map((m) =>
-        m.who === 'you'
-          ? { role: 'user' as const, content: m.text }
-          : {
-              role: 'assistant' as const,
-              // JSON-shaped turns — DeepSeek answers first-try with these
-              content: JSON.stringify({ reply: m.text, action: { type: 'none' } }),
-            },
-      )
+      historyRef.current = chatToHistory(saved)
     } catch {
       /* corrupted save → the brain just starts with a fresh memory */
     }
@@ -332,6 +416,186 @@ export default function Stage() {
     } catch {
       /* ignore malformed params */
     }
+  }, [])
+
+  /* ── MULTI-DEVICE SYNC ─────────────────────────────────────────────────
+   * Optional: the conversation follows the signed-in account across devices
+   * through the user's OWN Supabase row (RLS-scoped). Without config +
+   * sign-in every path below no-ops and guest mode behaves as before. */
+
+  /** Push the local chat up (debounced from the persist effect). */
+  const doPush = async (): Promise<void> => {
+    if (!getCfg()) return
+    const s = await ensureSession()
+    if (!s) {
+      setSyncIn(false)
+      return
+    }
+    try {
+      await pushRow(
+        messagesRef.current.slice(-CHAT_MAX),
+        keySyncEnabled() ? getDSKey() || null : null,
+        new Date(chatTsRef.current).toISOString(),
+      )
+      setSyncAt(Date.now())
+      setSyncErr('')
+    } catch (e) {
+      if (!navigator.onLine) return // offline is not an error worth showing
+      setSyncErr(syncFriendly(e)) // stale in the modal so the cause is visible
+    }
+  }
+
+  const schedulePush = () => {
+    if (!getCfg() || !currentEmail()) return // guest → per-device only
+    if (pushTimerRef.current) window.clearTimeout(pushTimerRef.current)
+    pushTimerRef.current = window.setTimeout(() => {
+      pushTimerRef.current = null
+      void doPush()
+    }, 2500)
+  }
+
+  /** Pull the account row; adopt it ONLY when newer than the local clock,
+   *  otherwise write ours back. Background calls stay quiet on failure —
+   *  "Sync now" in the modal surfaces the error state. */
+  const syncFromCloud = async (): Promise<void> => {
+    if (!getCfg()) return
+    const s = await ensureSession()
+    if (!s) {
+      setSyncIn(false)
+      return
+    }
+    setSyncIn(true)
+    let row: CloudRow | null
+    try {
+      row = await pullRow()
+    } catch {
+      return // offline / RLS / config — retried on focus or next edit
+    }
+    setSyncAt(Date.now())
+    if (!row) {
+      // brand-new account → this device's chat becomes the first cloud row
+      if (messagesRef.current.length > 1) await doPush()
+      return
+    }
+    const remote = sanitizeChat(row.chat)
+    const remoteTs = Date.parse(row.updated_at ?? '') || 0
+    if (remoteTs > chatTsRef.current && remote.length) {
+      fromCloudRef.current = true
+      chatTsRef.current = remoteTs
+      try {
+        localStorage.setItem(CHAT_TS_KEY, String(remoteTs))
+      } catch {
+        /* ignore */
+      }
+      setMessages(remote)
+      historyRef.current = chatToHistory(remote) // the brain remembers it too
+      setSyncErr('')
+    } else if (remoteTs < chatTsRef.current) {
+      await doPush() // this device is ahead → write back
+    }
+    if (keySyncEnabled() && row.api_key && !hasDSKey()) setDSKey(row.api_key)
+  }
+
+  const doAuth = async (mode: 'in' | 'up'): Promise<void> => {
+    if (syncBusy) return
+    const email = syncEmail.trim()
+    const pw = syncPass
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setSyncErr('Enter a valid e-mail address.')
+      return
+    }
+    if (pw.length < 6) {
+      setSyncErr('Password needs at least 6 characters.')
+      return
+    }
+    setSyncBusy(true)
+    setSyncErr('')
+    try {
+      if (mode === 'up') {
+        const pending = await signUp(email, pw)
+        if (pending) {
+          setSyncErr(
+            'Account created — open the confirmation link Supabase e-mailed you, then sign in. (Faster: switch Confirm email OFF in Authentication → Providers → Email.)',
+          )
+          return
+        }
+      } else {
+        await signIn(email, pw)
+      }
+      setSyncIn(true)
+      setSyncEmail('')
+      setSyncPass('')
+      await syncFromCloud()
+      say(
+        'syrax',
+        mode === 'up'
+          ? 'Account ready — your conversation now follows you across devices.'
+          : 'Signed in — your conversation now follows me on every device.',
+      )
+    } catch (e) {
+      setSyncErr(syncFriendly(e))
+    } finally {
+      setSyncBusy(false)
+    }
+  }
+
+  const doSignOutNow = async (): Promise<void> => {
+    setSyncBusy(true)
+    try {
+      await signOut()
+    } finally {
+      setSyncBusy(false)
+      setSyncIn(false)
+      setSyncAt(0)
+      setSyncErr('')
+    }
+  }
+
+  const saveSetup = (): void => {
+    try {
+      setCfg(cfgUrl, cfgAnon)
+      setCfgOn(true)
+      setSyncSetup(false)
+      setSyncErr('')
+      setSyncEmail('')
+      setSyncPass('')
+      void syncFromCloud() // first contact with the new database
+    } catch (e) {
+      setSyncErr(syncFriendly(e))
+    }
+  }
+
+  const forgetSetup = (): void => {
+    forgetCfg()
+    setCfgOn(false)
+    setSyncIn(false)
+    setSyncAt(0)
+    setSyncErr('')
+    setSyncEmail('')
+    setSyncPass('')
+    setCfgUrl('')
+    setCfgAnon('')
+    setSyncSetup(false)
+  }
+
+  /** Boot + wake sync: pull once on load (if configured) and again whenever
+   *  the tab regains focus — that focus pull IS the cross-device moment.
+   *  Listeners register UNCONDITIONALLY: configuring sync mid-session must
+   *  also get focus pulls (the boot effect would never re-run otherwise). */
+  useEffect(() => {
+    const wake = () => {
+      if (document.visibilityState === 'hidden') return
+      if (!getCfg()) return
+      void syncFromCloud()
+    }
+    window.addEventListener('focus', wake)
+    document.addEventListener('visibilitychange', wake)
+    if (getCfg()) void syncFromCloud()
+    return () => {
+      window.removeEventListener('focus', wake)
+      document.removeEventListener('visibilitychange', wake)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   /** Connection awareness — the status line tells the truth when the net drops. */
@@ -1498,7 +1762,7 @@ export default function Stage() {
               <span className="opacity-40">|</span>
               <span>stt en-in</span>
               <span className="opacity-40">|</span>
-              <span>core: deepseek-flash</span>
+              <span>core: gpt-4o-mini</span>
               <span className="opacity-40">|</span>
               <span>syrax os v1.0</span>
             </div>
@@ -1529,18 +1793,48 @@ export default function Stage() {
               <h2 className="text-[10px] font-semibold tracking-[0.25em] text-[#3B82F6] uppercase">Conversation</h2>
               <p className="mt-0.5 text-[11px] text-[#3B82F6]/50">You ↔ Syrax</p>
             </div>
-            <button
-              onClick={() => setKeyOpen(true)}
-              title={hasDSKey() ? 'Brain key installed — tap to change' : 'Add your DeepSeek API key'}
-              className="relative grid h-7 w-7 place-items-center rounded-lg border border-[#3B82F6]/30 text-[13px] text-[#3B82F6]/80 transition-colors hover:border-[#3B82F6]/70 hover:bg-[#3B82F6]/15 hover:text-white"
-            >
-              🔑
-              <span
-                className={`absolute -top-1 -right-1 h-2 w-2 rounded-full ${
-                  hasDSKey() ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]' : 'bg-amber-400'
-                }`}
-              />
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => {
+                  setSyncErr('')
+                  setSyncSetup(!getCfg())
+                  setSyncOpen(true)
+                }}
+                title={
+                  !cfgOn
+                    ? 'Multi-device sync — set up (optional)'
+                    : syncIn
+                      ? syncAt
+                        ? `Synced ${new Date(syncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                        : 'Signed in — tap to sync'
+                      : 'Sync ready — sign in to follow your chat across devices'
+                }
+                className="relative grid h-7 w-7 place-items-center rounded-lg border border-[#3B82F6]/30 text-[13px] text-[#3B82F6]/80 transition-colors hover:border-[#3B82F6]/70 hover:bg-[#3B82F6]/15 hover:text-white"
+              >
+                ☁
+                <span
+                  className={`absolute -top-1 -right-1 h-2 w-2 rounded-full ${
+                    syncIn
+                      ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]'
+                      : cfgOn
+                        ? 'bg-sky-400'
+                        : 'bg-slate-500'
+                  }`}
+                />
+              </button>
+              <button
+                onClick={() => setKeyOpen(true)}
+                title={hasDSKey() ? 'Brain key installed — tap to change' : 'Add your DeepSeek API key'}
+                className="relative grid h-7 w-7 place-items-center rounded-lg border border-[#3B82F6]/30 text-[13px] text-[#3B82F6]/80 transition-colors hover:border-[#3B82F6]/70 hover:bg-[#3B82F6]/15 hover:text-white"
+              >
+                🔑
+                <span
+                  className={`absolute -top-1 -right-1 h-2 w-2 rounded-full ${
+                    hasDSKey() ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]' : 'bg-amber-400'
+                  }`}
+                />
+              </button>
+            </div>
           </header>
 
           <div ref={chatRef} className="flex max-h-[46vh] min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3 lg:max-h-none">
@@ -1644,10 +1938,10 @@ export default function Stage() {
           >
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h2 className="text-sm font-black tracking-[0.3em] text-[#3B82F6] uppercase">🧠 Brain key</h2>
+                <h2 className="text-sm font-black tracking-[0.3em] text-[#3B82F6] uppercase">⚙ API keys</h2>
                 <p className="mt-1.5 text-[11.5px] leading-relaxed text-slate-400">
-                  Paste your DeepSeek API key once — it is saved <span className="text-[#93C5FD]">only in this browser</span>
-                  (never in the code or on GitHub) and powers my deepseek-flash replies.
+                  Paste your OpenAI API key once — it is saved <span className="text-[#93C5FD]">only in this browser</span>
+                  (never in the code or on GitHub) and powers my gpt-4o-mini replies.
                 </p>
               </div>
               <button
@@ -1669,7 +1963,7 @@ export default function Stage() {
                   const k = keyDraft.trim()
                   if (k) {
                     setDSKey(k)
-                    say('syrax', 'Brain connected — deepseek-flash is live. Ask me anything.')
+                    say('syrax', 'Brain connected — gpt-4o-mini is live. Ask me anything.')
                   }
                   setKeyDraft('')
                   setKeyOpen(false)
@@ -1681,7 +1975,7 @@ export default function Stage() {
 
             <div className="mt-3 flex items-center justify-between gap-2">
               <a
-                href="https://platform.deepseek.com/api_keys"
+                href="https://platform.openai.com/api-keys"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-[11px] text-[#3B82F6] underline underline-offset-2 transition-colors hover:text-white"
@@ -1705,7 +1999,7 @@ export default function Stage() {
                     const k = keyDraft.trim()
                     if (k) {
                       setDSKey(k)
-                      say('syrax', 'Brain connected — deepseek-flash is live. Ask me anything.')
+                      say('syrax', 'Brain connected — gpt-4o-mini is live. Ask me anything.')
                     }
                     setKeyDraft('')
                     setKeyOpen(false)
@@ -1720,6 +2014,238 @@ export default function Stage() {
             <p className="mt-3 text-[10.5px] text-slate-500">
               No key? Every voice command still works and Syrax answers with offline replies.
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* 🛰 MULTI-DEVICE SYNC — optional, runs on the user's OWN Supabase */}
+      {syncOpen && (
+        <div
+          className="fixed inset-0 z-[70] grid place-items-center bg-black/75 p-6 backdrop-blur-md"
+          onClick={() => setSyncOpen(false)}
+        >
+          <div
+            className="hud max-h-[88vh] w-full max-w-md overflow-y-auto rounded-3xl border border-[#3B82F6]/40 bg-[#071022]/95 p-6 shadow-[0_0_80px_rgba(59,130,246,0.35)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-black tracking-[0.3em] text-[#3B82F6] uppercase">
+                  🛰 Multi-device sync
+                </h2>
+                <p className="mt-1.5 text-[11.5px] leading-relaxed text-slate-400">
+                  Make this conversation follow you on every device — through{' '}
+                  <span className="text-[#93C5FD]">your own free Supabase database</span>. No server of
+                  ours in the middle: the browser talks straight to your project, and Row Level Security
+                  keeps every account's chat private. Skip it and Syrax stays exactly as it is now.
+                </p>
+              </div>
+              <button
+                onClick={() => setSyncOpen(false)}
+                aria-label="Close"
+                className="grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-[#3B82F6]/30 text-[#3B82F6]/80 transition-colors hover:bg-[#3B82F6]/20 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+
+            {!cfgOn || syncSetup ? (
+              /* ── view A: connect a database ── */
+              <>
+                <ol className="mt-4 list-inside list-decimal space-y-1.5 text-[11px] leading-relaxed text-slate-400 marker:text-[#3B82F6]">
+                  <li>
+                    Create a free project at{' '}
+                    <a
+                      href="https://supabase.com"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[#3B82F6] underline underline-offset-2"
+                    >
+                      supabase.com ↗
+                    </a>
+                  </li>
+                  <li>
+                    SQL Editor → paste <code className="text-[#93C5FD]">docs/sync_setup.sql</code> from the
+                    repo → Run
+                  </li>
+                  <li>
+                    Settings → API → copy the{' '}
+                    <b className="font-semibold text-slate-300">Project URL</b> +{' '}
+                    <b className="font-semibold text-slate-300">anon public key</b> below
+                  </li>
+                </ol>
+                <input
+                  autoFocus
+                  value={cfgUrl}
+                  onChange={(e) => setCfgUrl(e.target.value)}
+                  placeholder="https://xxxx.supabase.co"
+                  className="mt-4 w-full rounded-xl border border-[#3B82F6]/30 bg-black/40 px-3 py-2.5 font-mono text-[12.5px] text-white outline-none transition-colors focus:border-[#3B82F6]"
+                />
+                <input
+                  type="password"
+                  value={cfgAnon}
+                  onChange={(e) => setCfgAnon(e.target.value)}
+                  placeholder="anon public key (eyJ…)"
+                  className="mt-2 w-full rounded-xl border border-[#3B82F6]/30 bg-black/40 px-3 py-2.5 font-mono text-[12.5px] text-white outline-none transition-colors focus:border-[#3B82F6]"
+                />
+                {syncErr && <p className="mt-2 text-[11px] text-amber-300">{syncErr}</p>}
+                <div className="mt-4 flex items-center justify-end gap-2">
+                  {cfgOn && (
+                    <button
+                      onClick={() => {
+                        setSyncSetup(false)
+                        setSyncErr('')
+                      }}
+                      className="rounded-lg border border-[#3B82F6]/30 px-3 py-1.5 text-[11px] text-[#3B82F6]/80 transition-colors hover:bg-[#3B82F6]/15"
+                    >
+                      Back
+                    </button>
+                  )}
+                  <button
+                    onClick={saveSetup}
+                    className="rounded-lg bg-[#3B82F6] px-4 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#2563EB]"
+                  >
+                    Save &amp; connect
+                  </button>
+                </div>
+                <p className="mt-3 text-[10.5px] text-slate-500">
+                  The connection is stored only in this browser's localStorage — same once-per-device paste
+                  as the brain key.
+                </p>
+              </>
+            ) : !syncIn ? (
+              /* ── view B: sign in / create account ── */
+              <>
+                <input
+                  autoFocus
+                  type="email"
+                  autoComplete="email"
+                  value={syncEmail}
+                  onChange={(e) => setSyncEmail(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void doAuth('in')
+                  }}
+                  placeholder="you@example.com"
+                  className="mt-4 w-full rounded-xl border border-[#3B82F6]/30 bg-black/40 px-3 py-2.5 text-[13px] text-white outline-none transition-colors focus:border-[#3B82F6]"
+                />
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={syncPass}
+                  onChange={(e) => setSyncPass(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void doAuth('in')
+                  }}
+                  placeholder="password (6+ characters)"
+                  className="mt-2 w-full rounded-xl border border-[#3B82F6]/30 bg-black/40 px-3 py-2.5 text-[13px] text-white outline-none transition-colors focus:border-[#3B82F6]"
+                />
+                {syncErr && <p className="mt-2 text-[11px] text-amber-300">{syncErr}</p>}
+                <div className="mt-4 flex items-center justify-between gap-2">
+                  <button
+                    onClick={() => void doAuth('up')}
+                    disabled={syncBusy}
+                    className="text-[11px] text-[#3B82F6] underline underline-offset-2 transition-colors hover:text-white disabled:opacity-50"
+                  >
+                    Create account
+                  </button>
+                  <button
+                    onClick={() => void doAuth('in')}
+                    disabled={syncBusy}
+                    className="rounded-lg bg-[#3B82F6] px-4 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#2563EB] disabled:opacity-50"
+                  >
+                    {syncBusy ? 'Connecting…' : 'Sign in'}
+                  </button>
+                </div>
+                <p className="mt-3 text-[10.5px] text-slate-500">
+                  One account on every device: same chat, same brain key, same memory.
+                </p>
+              </>
+            ) : (
+              /* ── view C: signed in ── */
+              <>
+                <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-[#3B82F6]/25 bg-[#3B82F6]/[0.06] px-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="truncate text-[12px] font-semibold text-white">{currentEmail()}</p>
+                    <p className="text-[10.5px] text-slate-400">
+                      {syncAt
+                        ? `Synced ${new Date(syncAt).toLocaleString([], {
+                            day: 'numeric',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}`
+                        : 'Ready'}
+                    </p>
+                  </div>
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />
+                </div>
+
+                {syncErr && <p className="mt-2 text-[11px] text-amber-300">{syncErr}</p>}
+
+                <label className="mt-3 flex cursor-pointer items-start gap-2 text-[11px] leading-relaxed text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={keySyncOn}
+                    onChange={(e) => {
+                      setKeySyncOn(e.target.checked)
+                      setKeySync(e.target.checked)
+                      if (e.target.checked) void doPush()
+                    }}
+                    className="mt-0.5 accent-[#3B82F6]"
+                  />
+                  <span>
+                    Also sync my <b className="font-semibold text-slate-300">brain key</b> — stored as plain
+                    text in your own database row (off = stays on each device)
+                  </span>
+                </label>
+
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => {
+                        setSyncBusy(true)
+                        void syncFromCloud().finally(() => setSyncBusy(false))
+                      }}
+                      disabled={syncBusy}
+                      className="rounded-lg border border-[#3B82F6]/40 px-3 py-1.5 text-[11px] text-[#3B82F6] transition-colors hover:bg-[#3B82F6]/15 disabled:opacity-50"
+                    >
+                      {syncBusy ? 'Syncing…' : 'Sync now'}
+                    </button>
+                    <button
+                      onClick={() => void doSignOutNow()}
+                      disabled={syncBusy}
+                      className="rounded-lg border border-[#3B82F6]/30 px-3 py-1.5 text-[11px] text-slate-300 transition-colors hover:bg-[#3B82F6]/10 disabled:opacity-50"
+                    >
+                      Sign out
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <button
+                      onClick={() => {
+                        const c = getCfg()
+                        setCfgUrl(c?.url ?? '')
+                        setCfgAnon(c?.anon ?? '')
+                        setSyncErr('')
+                        setSyncSetup(true)
+                      }}
+                      className="text-[10.5px] text-[#3B82F6]/80 underline underline-offset-2 transition-colors hover:text-white"
+                    >
+                      Database setup
+                    </button>
+                    <button
+                      onClick={forgetSetup}
+                      className="rounded-lg border border-red-400/40 px-3 py-1.5 text-[11px] text-red-300 transition-colors hover:bg-red-500/15"
+                    >
+                      Forget
+                    </button>
+                  </div>
+                </div>
+                <p className="mt-3 text-[10.5px] text-slate-500">
+                  Open Syrax + sign in on each device — whenever the two chats differ, the newer
+                  conversation wins automatically.
+                </p>
+              </>
+            )}
           </div>
         </div>
       )}

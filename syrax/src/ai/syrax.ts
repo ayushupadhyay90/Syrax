@@ -5,6 +5,8 @@
  * If the backend/key is unavailable we fall back to a local intent matcher so
  * voice commands (play / open / close / search) still work offline.
  */
+import { getOpenAIKey, setOpenAIKey, hasOpenAIKey, chat as openaiChat } from './openai'
+
 export type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string }
 
 export type AgentCommand =
@@ -28,7 +30,7 @@ Rules:
 - NEVER emit play/open/close for questions, hypotheticals ("what if", "can you", "would you"), casual conversation, or mere mentions of these words — any action you invent is dropped by the system anyway.
 - NEVER narrate an action as if it already happened — no "Opening…", "Playing…", "Pulling up…", "I've opened…". You cannot perform actions. NEVER instruct the user how to phrase a command (no "say it as one clear command", no "try saying…", no corrections of their wording) — if something reads like a command you cannot act on, keep the reply to one short honest line.
 - The product name is always "Syrax" — never "Cyrex" or any other spelling.
-- Identity questions get a DIRECT, clear answer — these facts are safe to state briefly: created by Ayush, Navam, and Sandeep; built with React + Vite, Tailwind CSS, Three.js (3D particle field), Web Speech API (speech recognition + text-to-speech), DeepSeek deepseek-flash (the language model), hosted as an installable PWA on GitHub Pages; theme electric blue #3B82F6 on near-black; voice commands open REAL browser tabs; the mic is one-shot and only clear commands execute (you never execute actions yourself).
+- Identity questions get a DIRECT, clear answer — these facts are safe to state briefly: created by Ayush, Navam, and Sandeep; built with React + Vite, Tailwind CSS, Three.js (3D particle field), Web Speech API (speech recognition + text-to-speech), OpenAI gpt-4o-mini (the language model), hosted as an installable PWA on GitHub Pages; theme electric blue #3B82F6 on near-black; voice commands open REAL browser tabs; the mic is one-shot and only clear commands execute (you never execute actions yourself).
 - Style: refined and clear — lead with the direct answer, then at most one short supporting sentence. Plain text only (no markdown, no emojis), no filler ("certainly", "great question"), never repeat yourself or restate the question. Numbered lines only when the user asks for a list.
 - The long personal About intro stays card-only: never recite it as a whole — one short line max — EXCEPT the identity facts above, which you SHOULD state briefly when asked directly.
 - ALWAYS fill the "reply" field with a real answer — for ANY question or request: general knowledge, opinions, recommendations ("best movies of all time"), short notes, explanations, or casual/personal-style chat → answer conversationally with actual substance (up to ~120 words; plain numbered lines are fine for lists). Keep it to 1-2 sentences only for simple small talk. Never return an empty reply or a non-answer.`
@@ -277,12 +279,12 @@ function identityReply(raw: string): string | null {
     /\b(?:built|made|created|developed|designed)\s+(?:with|using|on|in|from)\b/.test(t) ||
     /\bwhat\s+(?:tech|technology)\b/.test(t)
   ) {
-    return 'Built with React and Vite, Tailwind CSS for styling, Three.js for the 3D particle field, the Web Speech API for voice, DeepSeek’s deepseek-flash as the brain, and hosted free as an installable PWA on GitHub Pages — all by Ayush, Navam, and Sandeep.'
+    return 'Built with React and Vite, Tailwind CSS for styling, Three.js for the 3D particle field, the Web Speech API for voice, OpenAI’s gpt-4o-mini as the brain, and hosted free as an installable PWA on GitHub Pages — all by Ayush, Navam, and Sandeep.'
   }
 
   // which AI model runs you
   if (/\b(?:which|what)\s+(?:model|llm|ai model)\b/.test(t) || /\bdeepseek\b/.test(t) || /\bchatgpt\b|\bgpt\b|\bopenai\b/.test(t)) {
-    return 'My brain runs on DeepSeek — the deepseek-flash model — called straight from your browser with your own key.'
+    return 'My brain runs on OpenAI — gpt-4o-mini — called straight from your browser with your own key.'
   }
 
   // where you live / how to install
@@ -292,7 +294,7 @@ function identityReply(raw: string): string | null {
 
   // privacy — honest, no claims we can't keep
   if (/\b(?:privacy|private|do you (?:store|save|keep|record)|is this (?:secure|safe)|tracking)\b/.test(t)) {
-    return 'Straight answer: your messages go to DeepSeek’s API to get replies, so no — I won’t pretend otherwise. Your API key stays only on this device, the repo has no secrets, and the mic is one-shot: it never keeps listening after a command.'
+    return 'Straight answer: your messages go to OpenAI’s API to get replies, so no — I won’t pretend otherwise. Your API key stays only on this device, the repo has no secrets, and the mic is one-shot: it never keeps listening after a command.'
   }
 
   return null
@@ -357,69 +359,19 @@ function worldReply(raw: string): string | null {
 
 /* ── One-time DeepSeek key (stored per device — GitHub Pages is static) ─ */
 
-const KEY_LS = 'syrax-ds-key'
-
-export function getDSKey(): string {
-  try {
-    return localStorage.getItem(KEY_LS) ?? ''
-  } catch {
-    return ''
-  }
-}
-
-export function setDSKey(k: string): void {
-  try {
-    if (k.trim()) localStorage.setItem(KEY_LS, k.trim())
-    else localStorage.removeItem(KEY_LS)
-  } catch {
-    /* private mode — the brain just stays offline */
-  }
-}
-
-export function hasDSKey(): boolean {
-  return getDSKey().length > 8
-}
+// OpenAI key helpers (re-exported under legacy names for UI compat).
+export const getDSKey = getOpenAIKey
+export const setDSKey = setOpenAIKey
+export const hasDSKey = hasOpenAIKey
 
 /** Direct browser → DeepSeek call (GitHub Pages has no server proxy).
  *  Mirrors api/chat.mjs exactly: deepseek-flash, thinking disabled, JSON mode,
  *  temp 0.5, max_tokens 384 — 2 attempts with the empty-body JSON nudge, 7s cap. */
-async function callDeepSeek(key: string, msgs: ChatMessage[]): Promise<string> {
-  const payload: Record<string, unknown> = {
-    model: 'deepseek-flash',
-    temperature: 0.5,
-    max_tokens: 384,
-    thinking: { type: 'disabled' },
-  }
-  if (JSON.stringify(msgs).toLowerCase().includes('json')) payload.response_format = { type: 'json_object' }
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const ctrl = new AbortController()
-    const to = window.setTimeout(() => ctrl.abort(), 7000)
-    try {
-      const res = await fetch('https://api.deepseek.com/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-        signal: ctrl.signal,
-        body: JSON.stringify({
-          ...payload,
-          messages: attempt === 0 ? msgs : [...msgs, { role: 'user', content: 'Respond with valid JSON now.' }],
-        }),
-      })
-      const data = (await res.json().catch(() => ({}))) as {
-        choices?: { message?: { content?: string } }[]
-      }
-      if (!res.ok) {
-        if (res.status === 401 || res.status === 402) return 'KEY_BAD' // bad/empty key → guide the user
-        continue // rate limit / server hiccup → one retry
-      }
-      const content = data.choices?.[0]?.message?.content ?? ''
-      if (content.trim()) return content
-    } catch (e) {
-      if (e instanceof DOMException && e.name === 'AbortError') break // dead network → fall back now
-    } finally {
-      window.clearTimeout(to)
-    }
-  }
-  return ''
+async function callOpenAI(key: string, msgs: ChatMessage[]): Promise<string> {
+  const content = await openaiChat(msgs as { role: string; content: string }[], key)
+  if (content === 'KEY_BAD') return 'KEY_BAD'
+  if (!content.trim()) return ''
+  return content
 }
 
 /** Dev-only: local FastAPI proxy on :8000 (key stays server-side locally). */
@@ -471,12 +423,12 @@ export async function askSyrax(history: ChatMessage[]): Promise<AgentCommand> {
 
   const key = getDSKey()
   let content = ''
-  if (key) content = await callDeepSeek(key, msgs) // browser-direct (GitHub Pages)
+  if (key) content = await callOpenAI(key, msgs) // browser-direct (GitHub Pages)
   else if (import.meta.env.DEV) content = await callProxy(msgs) // local FastAPI :8000
   if (content === 'KEY_BAD') {
     return {
       type: 'reply',
-      text: 'That brain key was rejected — tap the 🔑 button in the Conversation panel and paste a valid DeepSeek API key.',
+      text: 'That brain key was rejected — tap the 🔑 button in the Conversation panel and paste a valid OpenAI API key.',
     }
   }
   if (!content.trim()) return localAsk(lastUser) // ALWAYS answer something
